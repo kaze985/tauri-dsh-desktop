@@ -1,6 +1,6 @@
 [package]
 name = "tauri-dsh-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Windows desktop client for DeepSeek Harness (DSH)"
 authors = ["you"]
 edition = "2021"
