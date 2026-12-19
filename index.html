@@ -46,13 +46,22 @@
         </div>
       </section>
 
-      <section id="view-close" class="card hidden">
+      <section id="view-close" class="card card-close hidden">
+        <button id="btn-close-dismiss" class="icon-close" type="button" aria-label="返回主页面" title="返回主页面">×</button>
         <h2>关闭 DSH Desktop？</h2>
         <p class="msg">退出将停止 dsh 服务；最小化到托盘则继续在后台运行（定时任务等仍会执行）。</p>
+        <div id="lan-access-row" class="lan-row hidden">
+          <span class="lan-label">局域网访问地址（同一网络下的设备可用浏览器打开）</span>
+          <div class="lan-url-row">
+            <code id="lan-url" class="lan-url"></code>
+            <button id="btn-copy-lan" class="small" type="button">复制地址</button>
+          </div>
+        </div>
         <label class="remember"><input type="checkbox" id="remember-choice" /> 不再询问</label>
         <div class="actions">
-          <button id="btn-close-tray" class="primary">最小化到托盘</button>
-          <button id="btn-close-exit" class="ghost">退出程序</button>
+          <button id="btn-close-restart" class="ghost" type="button">重启服务</button>
+          <button id="btn-close-tray" class="primary" type="button">最小化到托盘</button>
+          <button id="btn-close-exit" class="ghost" type="button">退出程序</button>
         </div>
       </section>
     </main>

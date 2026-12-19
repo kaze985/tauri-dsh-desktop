@@ -7,15 +7,16 @@
 //! node/dsh grandchildren (plain child.kill() would orphan them and leave
 //! port 3080 held).
 
-use std::io::{BufRead, BufReader, Read};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-pub const HOST: &str = "127.0.0.1";
+pub const LOOPBACK: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
 pub const PORT: u16 = 3080;
 pub const READY_TIMEOUT_SECS: u64 = 30;
 pub const POLL_INTERVAL_MS: u64 = 300;
@@ -23,14 +24,53 @@ pub const POLL_INTERVAL_MS: u64 = 300;
 /// CREATE_NO_WINDOW: keep spawned processes from flashing console windows.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// True if something is already listening on the given port.
-pub fn port_busy_on(port: u16) -> bool {
-    TcpStream::connect((HOST, port)).is_ok()
+/// True if something is already listening at the given IPv4 address and port.
+pub fn port_busy_on(host: Ipv4Addr, port: u16) -> bool {
+    TcpStream::connect((host, port)).is_ok()
 }
 
-/// True if something is already listening on the service port.
-pub fn port_busy() -> bool {
-    port_busy_on(PORT)
+/// True if something is already listening on the service port at `host`.
+pub fn port_busy_at(host: Ipv4Addr) -> bool {
+    port_busy_on(host, PORT)
+}
+
+/// True when the address is a private (RFC1918) IPv4 address fit for LAN binding.
+pub fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+    {
+        return false;
+    }
+    let o = ip.octets();
+    o[0] == 10
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+}
+
+/// Pick the first usable LAN IPv4 address from candidates, preserving order.
+pub fn pick_lan_ipv4(candidates: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    candidates.iter().copied().find(|ip| is_usable_lan_ipv4(*ip))
+}
+
+/// Discover this machine's primary LAN IPv4 address via the default route.
+/// A connected UDP socket sends nothing; the OS route lookup only tells us
+/// which local interface address would carry outbound traffic.
+pub fn discover_lan_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let mut candidates = Vec::new();
+    for target in [("8.8.8.8", 80u16), ("1.1.1.1", 80u16)] {
+        if sock.connect(target).is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                if let std::net::IpAddr::V4(v4) = local.ip() {
+                    candidates.push(v4);
+                }
+            }
+        }
+    }
+    pick_lan_ipv4(&candidates)
 }
 
 /// Run a command, wait up to timeout_secs, return trimmed stdout on success.
@@ -105,13 +145,29 @@ pub fn dsh_version() -> Option<String> {
     run_out("dsh", &["--version"], 15)
 }
 
-/// Spawn dsh web hidden on the given port; returns the cmd.exe wrapper
-/// child that roots the whole process tree.
-pub fn spawn_dsh_on(port: u16) -> std::io::Result<Child> {
+/// Build the `dsh web` argument vector used to launch the service. When a
+/// fallback overlay is needed, `--patch` must precede the web app's own flags
+/// so the dsh launcher consumes it before passing the rest to the app.
+pub fn spawn_args(host: Ipv4Addr, port: u16, overlay: Option<&Path>) -> Vec<String> {
+    let mut args: Vec<String> = vec!["dsh".into(), "web".into()];
+    if let Some(path) = overlay {
+        args.push("--patch".into());
+        args.push(path.to_string_lossy().into_owned());
+    }
+    args.push("--host".into());
+    args.push(host.to_string());
+    args.push("--port".into());
+    args.push(port.to_string());
+    args.push("--no-open".into());
+    args
+}
+
+/// Spawn dsh web hidden on the given address and port; returns the cmd.exe
+/// wrapper child that roots the whole process tree.
+pub fn spawn_dsh_on(host: Ipv4Addr, port: u16, overlay: Option<&Path>) -> std::io::Result<Child> {
     Command::new("cmd")
-        .args(["/C", "dsh", "web", "--host", HOST, "--port"])
-        .arg(port.to_string())
-        .arg("--no-open")
+        .arg("/C")
+        .args(spawn_args(host, port, overlay))
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -127,9 +183,288 @@ pub fn kill_tree_by_pid(pid: u32) {
         .status();
 }
 
-/// Spawn dsh web on the default service port.
-pub fn spawn_dsh() -> std::io::Result<Child> {
-    spawn_dsh_on(PORT)
+// ---------------------------------------------------------------------------
+// LAN access: bind-address selection, dsh web profile sync, URL derivation.
+// ---------------------------------------------------------------------------
+
+const OLD_BLOCK_START: &str = "# --- remote-web-ui lan-bind block (managed - do not edit) ---";
+const OLD_BLOCK_END: &str = "# --- end remote-web-ui lan-bind block ---";
+const NEW_BLOCK_START: &str = "# --- dsh-desktop lan-bind block (managed by DSH Desktop) ---";
+const NEW_BLOCK_END: &str = "# --- end dsh-desktop lan-bind block ---";
+
+fn indent_width(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+fn yaml_scalar(value: &str) -> &str {
+    let trimmed = value.trim();
+    let no_comment = trimmed.split(" #").next().unwrap_or(trimmed).trim();
+    no_comment.trim_matches(|c| c == '\'' || c == '"')
+}
+
+fn managed_block_lines(host: Ipv4Addr, port: u16) -> Vec<String> {
+    vec![
+        NEW_BLOCK_START.to_string(),
+        "- id: webserver".to_string(),
+        "  name: '@deepseek-ai/dsh-host-webserver'".to_string(),
+        "  config:".to_string(),
+        format!("    host: '{host}'"),
+        format!("    port: {port}"),
+        NEW_BLOCK_END.to_string(),
+    ]
+}
+
+fn entry_is_webserver(block: &[String]) -> bool {
+    block.iter().any(|line| {
+        let trimmed = line.trim_start();
+        let candidate = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        candidate
+            .strip_prefix("id:")
+            .map(|value| yaml_scalar(value) == "webserver")
+            .unwrap_or(false)
+    })
+}
+
+fn rewrite_webserver_entry(block: &[String], host: Ipv4Addr, port: u16) -> Option<Vec<String>> {
+    let cfg_idx = block
+        .iter()
+        .position(|line| indent_width(line) > 0 && line.trim_start().starts_with("config:"))?;
+    if block[cfg_idx].trim() != "config:" {
+        // Inline config maps are left to the --patch overlay fallback.
+        return None;
+    }
+    let cfg_indent = indent_width(&block[cfg_idx]);
+    let mut cfg_end = block.len();
+    for (i, line) in block.iter().enumerate().skip(cfg_idx + 1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if indent_width(line) <= cfg_indent {
+            cfg_end = i;
+            break;
+        }
+    }
+    let child_indent = block[cfg_idx + 1..cfg_end]
+        .iter()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| indent_width(line))
+        .unwrap_or(cfg_indent + 2);
+    let mut host_idx = None;
+    let mut port_idx = None;
+    for (i, line) in block.iter().enumerate().take(cfg_end).skip(cfg_idx + 1) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("host:") && host_idx.is_none() {
+            host_idx = Some(i);
+        }
+        if trimmed.starts_with("port:") && port_idx.is_none() {
+            port_idx = Some(i);
+        }
+    }
+    let mut out = block.to_vec();
+    if let Some(i) = host_idx {
+        out[i] = format!("{}host: '{host}'", " ".repeat(indent_width(&out[i])));
+    }
+    if let Some(i) = port_idx {
+        out[i] = format!("{}port: {port}", " ".repeat(indent_width(&out[i])));
+    }
+    let mut insert_at = cfg_idx + 1;
+    if host_idx.is_none() {
+        out.insert(
+            insert_at,
+            format!("{}host: '{host}'", " ".repeat(child_indent)),
+        );
+        insert_at += 1;
+    }
+    if port_idx.is_none() {
+        out.insert(
+            insert_at,
+            format!("{}port: {port}", " ".repeat(child_indent)),
+        );
+    }
+    Some(out)
+}
+
+/// Rewrite a profile `cordis.patch.yml` so its webserver entry binds
+/// `host:port`. Returns None when the content cannot be safely edited.
+pub fn apply_bind_to_profile_patch(content: &str, host: Ipv4Addr, port: u16) -> Option<String> {
+    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("- ") || line.as_str() == "-")
+        .map(|(i, _)| i)
+        .collect();
+    let first_code = lines.iter().find(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with('#')
+    });
+    let is_empty_list = match first_code {
+        None => true,
+        Some(first) => {
+            first.trim() == "[]"
+                && lines.iter().all(|line| {
+                    let t = line.trim();
+                    t.is_empty() || t.starts_with('#') || t == "[]"
+                })
+        }
+    };
+    if starts.is_empty() {
+        if !is_empty_list {
+            return None;
+        }
+        let mut out = managed_block_lines(host, port);
+        out.extend(
+            lines
+                .iter()
+                .filter(|line| !line.trim().is_empty() && line.trim() != "[]")
+                .cloned(),
+        );
+        return Some(out.join(eol) + eol);
+    }
+
+    let mut ranges = Vec::new();
+    for (k, &start) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).copied().unwrap_or(lines.len());
+        ranges.push((start, end));
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    let mut found = false;
+    for (start, end) in ranges {
+        out.extend(lines[cursor..start].iter().cloned());
+        let block = &lines[start..end];
+        if entry_is_webserver(block) {
+            out.extend(rewrite_webserver_entry(block, host, port)?);
+            found = true;
+        } else {
+            out.extend(block.iter().cloned());
+        }
+        cursor = end;
+    }
+    out.extend(lines[cursor..].iter().cloned());
+    if !found {
+        let mut prefixed = managed_block_lines(host, port);
+        prefixed.extend(out);
+        out = prefixed;
+    }
+    for line in out.iter_mut() {
+        let trimmed = line.trim();
+        if trimmed == OLD_BLOCK_START {
+            *line = NEW_BLOCK_START.to_string();
+        } else if trimmed == OLD_BLOCK_END {
+            *line = NEW_BLOCK_END.to_string();
+        }
+    }
+    Some(out.join(eol) + eol)
+}
+
+/// YAML overlay passed through `--patch` when the profile file cannot be edited.
+pub fn build_overlay(host: Ipv4Addr, port: u16) -> String {
+    format!(
+        "# dsh-desktop lan-bind overlay (managed by DSH Desktop)\n- id: webserver\n  name: '@deepseek-ai/dsh-host-webserver'\n  config:\n    host: '{host}'\n    port: {port}\n"
+    )
+}
+
+/// Path to the dsh web profile patch file under the configured DSH home.
+pub fn dsh_profile_patch_path() -> Option<PathBuf> {
+    let home = std::env::var_os("DSH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".dsh")))?;
+    let path = home.join("profiles").join("web").join("cordis.patch.yml");
+    path.exists().then_some(path)
+}
+
+/// Write the bind address into the user's dsh web profile. Returns true when
+/// the profile file now holds the requested bind; false means the caller must
+/// fall back to a `--patch` overlay.
+pub fn apply_profile_bind(host: Ipv4Addr, port: u16) -> bool {
+    let Some(path) = dsh_profile_patch_path() else {
+        return false;
+    };
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Some(updated) = apply_bind_to_profile_patch(&content, host, port) else {
+        return false;
+    };
+    if updated == content {
+        return true;
+    }
+    let tmp = path.with_file_name("cordis.patch.yml.dsh-desktop.tmp");
+    if std::fs::write(&tmp, updated.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, &path).is_ok() {
+            return true;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(&path, updated.as_bytes()).is_ok()
+}
+
+/// Write the fallback overlay into `dir` and return its path.
+pub fn write_overlay(dir: &Path, host: Ipv4Addr, port: u16) -> Option<PathBuf> {
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join("dsh-lan-overlay.yml");
+    let content = build_overlay(host, port);
+    let unchanged = std::fs::read_to_string(&path)
+        .map(|existing| existing == content)
+        .unwrap_or(false);
+    if !unchanged && std::fs::write(&path, content.as_bytes()).is_err() {
+        return None;
+    }
+    Some(path)
+}
+
+/// The clean (tokenless) service URL for the given bind address.
+pub fn service_url(host: Ipv4Addr, port: u16) -> String {
+    format!("http://{host}:{port}/")
+}
+
+/// Replace the host of an authenticated dsh web URL with the bound LAN IPv4,
+/// preserving scheme, port, path and query (including ?token=).
+pub fn lan_url_from_auth_url(auth_url: &str, lan_ip: Ipv4Addr) -> Option<String> {
+    let (scheme, rest) = auth_url.trim().split_once("://")?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let rest = rest.trim_end();
+    let (authority, tail) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let port = authority
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    let new_authority = match port {
+        Some(p) => format!("{lan_ip}:{p}"),
+        None => lan_ip.to_string(),
+    };
+    Some(format!("{scheme}://{new_authority}{tail}"))
+}
+
+/// Copy text to the Windows clipboard via the built-in `clip` tool.
+pub fn set_clipboard(text: &str) -> bool {
+    let Ok(mut child) = Command::new("cmd")
+        .args(["/C", "clip"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(text.as_bytes()).is_err() {
+            let _ = child.kill();
+            return false;
+        }
+    }
+    child.wait().map(|status| status.success()).unwrap_or(false)
 }
 
 /// Kill via the Child handle (used when we still own it).
@@ -179,16 +514,39 @@ mod tests {
     /// Port precheck: a listening socket makes port_busy_on true, and
     /// releasing it makes it false again.
     #[test]
-    fn port_precheck_detects_listener() {
+    fn port_precheck_detects_listener_at_given_host() {
         let port: u16 = 3099;
-        assert!(!port_busy_on(port), "port should be free before the test");
-        let listener = std::net::TcpListener::bind((HOST, port)).expect("bind test port");
-        assert!(port_busy_on(port), "port_busy_on must see the listener");
+        assert!(
+            !port_busy_on(Ipv4Addr::LOCALHOST, port),
+            "port should be free before the test"
+        );
+        let listener =
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("bind test port");
+        assert!(
+            port_busy_on(Ipv4Addr::LOCALHOST, port),
+            "port_busy_on must see the listener"
+        );
         drop(listener);
         assert!(
-            !port_busy_on(port),
+            !port_busy_on(Ipv4Addr::LOCALHOST, port),
             "port should be free after dropping the listener"
         );
+    }
+
+    /// A listener bound to the LAN address alone must not read as loopback-busy.
+    #[test]
+    fn port_precheck_is_per_bind_address() {
+        let Some(lan) = discover_lan_ipv4() else {
+            return;
+        };
+        let port: u16 = 3098;
+        let listener = std::net::TcpListener::bind((lan, port)).expect("bind LAN test port");
+        assert!(port_busy_on(lan, port));
+        assert!(
+            !port_busy_on(Ipv4Addr::LOCALHOST, port),
+            "LAN-only listener must not read as loopback-busy"
+        );
+        drop(listener);
     }
 
     #[test]
@@ -213,6 +571,171 @@ mod tests {
     #[test]
     fn ignores_unrelated_lines() {
         assert!(parse_auth_url("some other log line").is_none());
+    }
+
+
+    #[test]
+    fn pick_lan_ipv4_accepts_only_private_lan_addresses() {
+        use std::net::Ipv4Addr;
+        let cases = [
+            ("192.168.7.210", Some("192.168.7.210")),
+            ("10.0.0.5", Some("10.0.0.5")),
+            ("172.16.3.4", Some("172.16.3.4")),
+            ("172.31.255.254", Some("172.31.255.254")),
+            ("172.32.0.1", None),
+            ("172.15.0.1", None),
+            ("127.0.0.1", None),
+            ("169.254.10.2", None),
+            ("8.8.8.8", None),
+            ("0.0.0.0", None),
+            ("255.255.255.255", None),
+        ];
+        for (input, expected) in cases {
+            let ip: Ipv4Addr = input.parse().unwrap();
+            let want = expected.map(|s| s.parse::<Ipv4Addr>().unwrap());
+            assert_eq!(pick_lan_ipv4(&[ip]), want, "input {input}");
+        }
+    }
+
+    #[test]
+    fn pick_lan_ipv4_skips_unusable_and_keeps_order() {
+        use std::net::Ipv4Addr;
+        let candidates: Vec<Ipv4Addr> = ["169.254.1.2", "192.168.1.9", "10.1.2.3"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(
+            pick_lan_ipv4(&candidates),
+            Some("192.168.1.9".parse().unwrap())
+        );
+        assert_eq!(pick_lan_ipv4(&[]), None);
+    }
+
+    const STALE_PATCH: &str = concat!(
+        "# --- remote-web-ui lan-bind block (managed - do not edit) ---\n",
+        "- id: webserver\n",
+        "  name: '@deepseek-ai/dsh-host-webserver'\n",
+        "  config:\n",
+        "    host: '127.0.0.1'\n",
+        "    port: 3080\n",
+        "    compression: gzip\n",
+        "    compressionLevel: 1\n",
+        "    compressionThresholdBytes: 1024\n",
+        "# --- end remote-web-ui lan-bind block ---\n",
+        "\n",
+        "- id: web-ui-ssh\n",
+        "  name: \"@linxin666/dsh-ssh\"\n",
+        "  disabled: false\n",
+    );
+
+    #[test]
+    fn applies_bind_to_existing_webserver_block_and_renames_stale_marker() {
+        let host: Ipv4Addr = "192.168.7.210".parse().unwrap();
+        let out = apply_bind_to_profile_patch(STALE_PATCH, host, 3080)
+            .expect("stale lan-bind block should be rewritable");
+        assert!(out.contains("# --- dsh-desktop lan-bind block (managed by DSH Desktop) ---"));
+        assert!(out.contains("# --- end dsh-desktop lan-bind block ---"));
+        assert!(out.contains("    host: '192.168.7.210'"));
+        assert!(out.contains("    port: 3080"));
+        assert!(out.contains("    compression: gzip"));
+        assert!(out.contains("    compressionLevel: 1"));
+        assert!(out.contains("    compressionThresholdBytes: 1024"));
+        assert!(out.contains("- id: web-ui-ssh"));
+        assert!(!out.contains("remote-web-ui"));
+        assert!(!out.contains("127.0.0.1"));
+
+        let back = apply_bind_to_profile_patch(&out, Ipv4Addr::LOCALHOST, 3080).unwrap();
+        assert!(back.contains("    host: '127.0.0.1'"));
+    }
+
+    #[test]
+    fn inserts_managed_block_when_no_webserver_entry_exists() {
+        let src = "- id: web-ui-ssh\n  disabled: false\n";
+        let out = apply_bind_to_profile_patch(src, "10.0.0.8".parse().unwrap(), 3080).unwrap();
+        assert!(out.starts_with("# --- dsh-desktop lan-bind block (managed by DSH Desktop) ---"));
+        assert!(out.contains("    host: '10.0.0.8'"));
+        assert!(out.contains("    port: 3080"));
+        assert!(out.contains("- id: web-ui-ssh"));
+    }
+
+    #[test]
+    fn adds_host_and_port_to_webserver_config_missing_them() {
+        let src = concat!(
+            "- id: webserver\n",
+            "  name: '@deepseek-ai/dsh-host-webserver'\n",
+            "  config:\n",
+            "    compression: gzip\n",
+        );
+        let out = apply_bind_to_profile_patch(src, "192.168.1.20".parse().unwrap(), 3080).unwrap();
+        assert!(out.contains("    host: '192.168.1.20'"));
+        assert!(out.contains("    port: 3080"));
+        assert!(out.contains("    compression: gzip"));
+    }
+
+    #[test]
+    fn refuses_non_list_profile_patch() {
+        assert!(apply_bind_to_profile_patch("not-a-list: true\n", Ipv4Addr::LOCALHOST, 3080).is_none());
+    }
+
+    #[test]
+    fn writes_managed_block_for_empty_or_empty_list_patch() {
+        let out = apply_bind_to_profile_patch("[]\n", "10.1.1.1".parse().unwrap(), 3080).unwrap();
+        assert!(out.contains("- id: webserver"));
+        assert!(out.contains("    host: '10.1.1.1'"));
+        assert!(!out.contains("[]"));
+        let out2 = apply_bind_to_profile_patch("", "10.1.1.1".parse().unwrap(), 3080).unwrap();
+        assert!(out2.contains("host: '10.1.1.1'"));
+    }
+
+    #[test]
+    fn builds_overlay_pinning_host_and_port() {
+        let y = build_overlay("192.168.7.210".parse().unwrap(), 3080);
+        assert!(y.contains("- id: webserver"));
+        assert!(y.contains("    host: '192.168.7.210'"));
+        assert!(y.contains("    port: 3080"));
+    }
+
+    #[test]
+    fn derives_lan_url_preserving_port_and_token() {
+        let ip: Ipv4Addr = "192.168.7.210".parse().unwrap();
+        assert_eq!(
+            lan_url_from_auth_url("http://127.0.0.1:3080/?token=abc", ip).as_deref(),
+            Some("http://192.168.7.210:3080/?token=abc")
+        );
+        assert_eq!(
+            lan_url_from_auth_url("http://127.0.0.1:3080/ui?token=abc&x=1", ip).as_deref(),
+            Some("http://192.168.7.210:3080/ui?token=abc&x=1")
+        );
+        assert_eq!(
+            lan_url_from_auth_url("http://192.168.7.210:3099/?token=zzz", ip).as_deref(),
+            Some("http://192.168.7.210:3099/?token=zzz")
+        );
+        assert_eq!(lan_url_from_auth_url("not a url", ip), None);
+    }
+
+    #[test]
+    fn spawn_args_place_overlay_before_app_flags() {
+        let ip: Ipv4Addr = "192.168.7.210".parse().unwrap();
+        let args = spawn_args(ip, 3080, Some(std::path::Path::new("C:/tmp/overlay.yml")));
+        assert_eq!(
+            args,
+            vec![
+                "dsh",
+                "web",
+                "--patch",
+                "C:/tmp/overlay.yml",
+                "--host",
+                "192.168.7.210",
+                "--port",
+                "3080",
+                "--no-open"
+            ]
+        );
+        let args_no_overlay = spawn_args(Ipv4Addr::LOCALHOST, 3080, None);
+        assert_eq!(
+            args_no_overlay,
+            vec!["dsh", "web", "--host", "127.0.0.1", "--port", "3080", "--no-open"]
+        );
     }
 
     /// Tree kill: cmd /C ping -t builds a cmd.exe -> ping.exe tree that never

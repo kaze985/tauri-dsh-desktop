@@ -58,12 +58,31 @@ function render(status: ShellStatus) {
   }
 }
 
+async function refreshLanRow() {
+  const row = $("lan-access-row");
+  try {
+    const url = await invoke<string | null>("get_lan_url");
+    if (url) {
+      ($("lan-url") as HTMLElement).textContent = url;
+      row.classList.remove("hidden");
+    } else {
+      row.classList.add("hidden");
+    }
+  } catch {
+    row.classList.add("hidden");
+  }
+}
+
 function renderFromHash() {
   const h = location.hash;
   if (h === "#close-dialog") {
     show(views.close);
+    void refreshLanRow();
   } else if (h === "#stopped") {
     show(views.stopped);
+  } else if (h === "#restarting") {
+    ($("loading-text") as HTMLElement).textContent = "正在重启 dsh 服务…";
+    show(views.loading);
   } else if (h === "#upgrading") {
     ($("loading-text") as HTMLElement).textContent =
       "正在升级 dsh，完成后将重启服务…";
@@ -103,6 +122,18 @@ window.addEventListener("DOMContentLoaded", () => {
       remember: ($("remember-choice") as HTMLInputElement).checked,
     }),
   );
+  $("btn-close-dismiss").addEventListener("click", () => invoke("dismiss_close"));
+  $("btn-close-restart").addEventListener("click", () => invoke("retry_startup"));
+  $("btn-copy-lan").addEventListener("click", async () => {
+    const btn = $("btn-copy-lan");
+    const ok = await invoke<boolean>("copy_lan_url").catch(() => false);
+    const original = btn.dataset.label ?? btn.textContent ?? "复制地址";
+    btn.dataset.label = original;
+    btn.textContent = ok ? "已复制" : "复制失败";
+    window.setTimeout(() => {
+      btn.textContent = original;
+    }, 1500);
+  });
   $("btn-close-tray").addEventListener("click", () =>
     invoke("choose_close", {
       action: "tray",

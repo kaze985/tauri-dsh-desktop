@@ -9,12 +9,10 @@ use std::time::{Duration, Instant};
 use prefs::CloseAction;
 use serde::Serialize;
 use state::AppState;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
-
-const SERVICE_URL: &str = "http://127.0.0.1:3080/";
 
 pub enum StartKind {
     Boot,
@@ -119,8 +117,13 @@ fn restore_content(app: &AppHandle, w: &tauri::WebviewWindow) {
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or_else(|| SERVICE_URL.to_string());
-        let _ = w.navigate(tauri::Url::parse(&target).unwrap());
+            .unwrap_or_else(|| {
+                let bind = *app.state::<AppState>().bind_addr.lock().unwrap();
+                service::service_url(bind, service::PORT)
+            });
+        if let Ok(url) = tauri::Url::parse(&target) {
+            let _ = w.navigate(url);
+        }
     } else {
         navigate_shell(app, "stopped");
     }
@@ -145,8 +148,9 @@ fn exit_app_impl(app: &AppHandle) {
     app.exit(0);
 }
 
-/// Full startup sequence: dsh check -> port precheck -> spawn -> readiness
-/// poll -> navigate to the service UI. Emits shell states along the way.
+/// Full startup sequence: dsh check -> bind address selection -> profile sync
+/// -> port precheck -> spawn -> readiness poll -> navigate to the service UI.
+/// Emits shell states along the way.
 pub async fn startup_sequence(app: &AppHandle, _kind: StartKind) {
     emit(app, "loading", None, Some("正在启动 dsh 服务…".to_string()));
 
@@ -155,17 +159,55 @@ pub async fn startup_sequence(app: &AppHandle, _kind: StartKind) {
         return;
     }
 
-    if service::port_busy() {
+    // Resolve the bind address for this run: LAN IPv4 when enabled and
+    // available, otherwise loopback.
+    let lan_enabled = app.state::<AppState>().prefs.lock().unwrap().lan_access;
+    let bind_addr = if lan_enabled {
+        service::discover_lan_ipv4().unwrap_or(service::LOOPBACK)
+    } else {
+        service::LOOPBACK
+    };
+    {
+        let state = app.state::<AppState>();
+        *state.bind_addr.lock().unwrap() = bind_addr;
+        *state.lan_url.lock().unwrap() = None;
+    }
+    if bind_addr != service::LOOPBACK {
+        eprintln!(
+            "[shell] LAN access on: binding dsh web to {bind_addr}:{}",
+            service::PORT
+        );
+    } else if lan_enabled {
+        eprintln!("[shell] LAN access on but no usable LAN IPv4 found; falling back to 127.0.0.1");
+    }
+
+    // Apply the bind address to the dsh web profile (a stale lan-bind block
+    // there pins host/port). Fall back to a --patch overlay only when the
+    // profile file cannot be edited.
+    let overlay = if service::apply_profile_bind(bind_addr, service::PORT) {
+        None
+    } else {
+        eprintln!("[shell] could not update dsh web profile; using --patch overlay fallback");
+        app.path()
+            .app_config_dir()
+            .ok()
+            .and_then(|dir| service::write_overlay(&dir, bind_addr, service::PORT))
+    };
+
+    if service::port_busy_at(bind_addr) {
         emit(
             app,
             "error",
             Some("port-occupied"),
-            Some("3080 端口已被占用。请先关闭占用该端口的程序，然后重试。".to_string()),
+            Some(format!(
+                "{bind_addr}:{} 端口已被占用。请先关闭占用该端口的程序，然后重试。",
+                service::PORT
+            )),
         );
         return;
     }
 
-    let mut child = match service::spawn_dsh() {
+    let mut child = match service::spawn_dsh_on(bind_addr, service::PORT, overlay.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             emit(
@@ -191,7 +233,7 @@ pub async fn startup_sequence(app: &AppHandle, _kind: StartKind) {
     let deadline = Instant::now() + Duration::from_secs(service::READY_TIMEOUT_SECS);
     let mut ready = false;
     while Instant::now() < deadline {
-        if service::port_busy() {
+        if service::port_busy_at(bind_addr) {
             ready = true;
             break;
         }
@@ -234,9 +276,20 @@ pub async fn startup_sequence(app: &AppHandle, _kind: StartKind) {
         }
         found
     };
-    let target = auth_url.unwrap_or_else(|| SERVICE_URL.to_string());
+    let lan_url = if bind_addr != service::LOOPBACK {
+        auth_url
+            .as_deref()
+            .filter(|u| u.contains("token="))
+            .and_then(|u| service::lan_url_from_auth_url(u, bind_addr))
+    } else {
+        None
+    };
+    *app.state::<AppState>().lan_url.lock().unwrap() = lan_url;
+    let target = auth_url.unwrap_or_else(|| service::service_url(bind_addr, service::PORT));
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.navigate(tauri::Url::parse(&target).unwrap());
+        if let Ok(url) = tauri::Url::parse(&target) {
+            let _ = w.navigate(url);
+        }
     }
 
     spawn_watchdog(app.clone(), child);
@@ -261,7 +314,8 @@ fn spawn_watchdog(app: AppHandle, mut child: std::process::Child) {
                 }
                 let shutting = state.shutting_down.load(Ordering::SeqCst);
                 let upgrading = state.upgrading.load(Ordering::SeqCst);
-                if !shutting && !upgrading {
+                let restarting = state.restarting.load(Ordering::SeqCst);
+                if !shutting && !upgrading && !restarting {
                     emit(&app, "stopped", None, None);
                     navigate_shell(&app, "stopped");
                 }
@@ -271,12 +325,61 @@ fn spawn_watchdog(app: AppHandle, mut child: std::process::Child) {
     });
 }
 
+/// Restart the dsh service through the full startup sequence. Returns false
+/// when a restart is already in flight (the request is ignored). A `loading_hash`
+/// first routes the shell to a loading page; `delay_ms` gives that page time to
+/// load and register its status listener before events start flowing.
+fn begin_restart(app: &AppHandle, loading_hash: Option<&str>, delay_ms: u64) -> bool {
+    let state = app.state::<AppState>();
+    if state.restarting.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    if let Some(hash) = loading_hash {
+        navigate_shell(app, hash);
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        shutdown_service(&handle);
+        startup_sequence(&handle, StartKind::Retry).await;
+        handle
+            .state::<AppState>()
+            .restarting
+            .store(false, Ordering::SeqCst);
+    });
+    true
+}
+
 #[tauri::command]
 fn retry_startup(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        shutdown_service(&app);
-        startup_sequence(&app, StartKind::Retry).await;
-    });
+    begin_restart(&app, None, 0);
+}
+
+/// Current tokenized LAN access URL, if LAN access is active this run.
+#[tauri::command]
+fn get_lan_url(app: AppHandle) -> Option<String> {
+    app.state::<AppState>().lan_url.lock().unwrap().clone()
+}
+
+/// Copy the current LAN access URL to the clipboard; false when unavailable.
+#[tauri::command]
+fn copy_lan_url(app: AppHandle) -> bool {
+    let url = app.state::<AppState>().lan_url.lock().unwrap().clone();
+    match url {
+        Some(u) => service::set_clipboard(&u),
+        None => false,
+    }
+}
+
+/// Dismiss the close confirmation page and return to the main page
+/// (service UI when alive, service-stopped page otherwise).
+#[tauri::command]
+fn dismiss_close(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        restore_content(&app, &w);
+    }
 }
 
 #[tauri::command]
@@ -343,7 +446,10 @@ pub fn run() {
             retry_startup,
             exit_app,
             choose_close,
-            install_dsh
+            install_dsh,
+            get_lan_url,
+            copy_lan_url,
+            dismiss_close
         ])
         .setup(|app| {
             // Load persisted close behavior.
@@ -353,20 +459,62 @@ pub fn run() {
                 *state.prefs.lock().unwrap() = loaded;
             }
 
-            // Tray: show window / check update / reset close behavior / exit.
+            // Tray: show window / LAN access switch / copy LAN address /
+            // check update / reset close behavior / exit.
+            let lan_enabled = app.state::<AppState>().prefs.lock().unwrap().lan_access;
             let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let lan_i = CheckMenuItem::with_id(
+                app,
+                "lan-access",
+                "局域网访问",
+                true,
+                lan_enabled,
+                None::<&str>,
+            )?;
+            let copy_lan_i =
+                MenuItem::with_id(app, "copy-lan-url", "复制局域网地址", true, None::<&str>)?;
             let check_i = MenuItem::with_id(app, "check-update", "检查更新", true, None::<&str>)?;
             let reset_i =
                 MenuItem::with_id(app, "reset-close", "重置关闭行为", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &check_i, &reset_i, &quit_i])?;
+            let menu = Menu::with_items(
+                app,
+                &[&show_i, &lan_i, &copy_lan_i, &check_i, &reset_i, &quit_i],
+            )?;
+            let lan_item = lan_i.clone();
             let tray = TrayIconBuilder::with_id("main-tray")
                 .icon(app.default_window_icon().expect("window icon").clone())
                 .tooltip("DSH Desktop")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => show_window(app),
+                    "lan-access" => {
+                        let enabled = {
+                            let state = app.state::<AppState>();
+                            let mut p = state.prefs.lock().unwrap();
+                            p.lan_access = !p.lan_access;
+                            prefs::save(app, &p);
+                            p.lan_access
+                        };
+                        let _ = lan_item.set_checked(enabled);
+                        // Show the loading page, then re-run the startup
+                        // sequence so the new bind address takes effect.
+                        begin_restart(app, Some("restarting"), 600);
+                    }
+                    "copy-lan-url" => {
+                        let url = app.state::<AppState>().lan_url.lock().unwrap().clone();
+                        match url {
+                            Some(u) => {
+                                service::set_clipboard(&u);
+                            }
+                            None => {
+                                app.dialog()
+                                    .message("当前没有可用的局域网访问地址：局域网访问已关闭，或未检测到局域网 IPv4。")
+                                    .show(|_| {});
+                            }
+                        }
+                    }
                     "quit" => exit_app_impl(app),
                     "check-update" => {
                         let a = app.clone();

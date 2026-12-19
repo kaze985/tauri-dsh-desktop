@@ -1,3 +1,4 @@
+use std::net::Ipv4Addr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +14,14 @@ pub struct AppState {
     pub shutting_down: AtomicBool,
     /// True while an upgrade is in flight; suppresses crash UI during restarts.
     pub upgrading: AtomicBool,
-    /// Persisted user preferences (close behavior).
+    /// True while a restart (retry/toggle/close-page) is in flight; suppresses the
+    /// watchdog's "service stopped" page while the old process tree is killed.
+    pub restarting: AtomicBool,
+    /// IPv4 address the current dsh web service is bound to.
+    pub bind_addr: Mutex<Ipv4Addr>,
+    /// Tokenized LAN access URL for the current run (None when LAN access is inactive).
+    pub lan_url: Mutex<Option<String>>,
+    /// Persisted user preferences (close behavior, LAN access).
     pub prefs: Mutex<Prefs>,
 }
 
@@ -24,6 +32,9 @@ impl Default for AppState {
             web_url: Arc::new(Mutex::new(None)),
             shutting_down: AtomicBool::new(false),
             upgrading: AtomicBool::new(false),
+            restarting: AtomicBool::new(false),
+            bind_addr: Mutex::new(Ipv4Addr::LOCALHOST),
+            lan_url: Mutex::new(None),
             prefs: Mutex::new(Prefs::default()),
         }
     }

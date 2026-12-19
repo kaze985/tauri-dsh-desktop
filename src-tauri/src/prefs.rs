@@ -18,12 +18,20 @@ pub enum CloseAction {
 pub struct Prefs {
     #[serde(default)]
     pub close_action: CloseAction,
+    /// Expose the dsh web UI on the machine's LAN IPv4 address (default on).
+    #[serde(default = "default_true")]
+    pub lan_access: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             close_action: CloseAction::Ask,
+            lan_access: true,
         }
     }
 }
@@ -56,5 +64,24 @@ pub fn save(app: &AppHandle, prefs: &Prefs) {
             path,
             serde_json::to_string_pretty(prefs).unwrap_or_default(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_access_defaults_true_for_old_prefs_json() {
+        let p: Prefs = serde_json::from_str(r#"{"close_action":"tray"}"#).unwrap();
+        assert!(p.lan_access);
+        assert_eq!(p.close_action, CloseAction::Tray);
+    }
+
+    #[test]
+    fn lan_access_false_is_respected() {
+        let p: Prefs =
+            serde_json::from_str(r#"{"close_action":"ask","lan_access":false}"#).unwrap();
+        assert!(!p.lan_access);
     }
 }
