@@ -743,25 +743,50 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// Pick the line that best explains why dsh exited from its stderr tail.
+/// Pick DSH's own fatal diagnostic from the stderr tail, when present.
 /// DSH's fail-loud handler prints `dsh: fatal uncaught exception: ...` or
-/// `dsh: fatal load failure: ...`; fall back to the last non-empty line.
+/// `dsh: fatal load failure: ...` before exiting with code 1. Any other
+/// trailing line is just the last log message and must not be presented as
+/// the crash cause: native crashes (e.g. 0xC0000409) print nothing there.
 pub fn summarize_failure(tail: &[String]) -> Option<String> {
-    let clean: Vec<&str> = tail
-        .iter()
+    tail.iter()
+        .rev()
         .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .collect();
-    let fatal = clean.iter().rev().find(|line| {
-        line.contains("fatal uncaught exception") || line.contains("fatal load failure")
-    });
-    if let Some(line) = fatal {
-        return Some(truncate_chars(line, SUMMARY_MAX_CHARS));
+        .find(|line| {
+            line.starts_with("dsh: fatal ")
+                || line.contains("fatal uncaught exception")
+                || line.contains("fatal load failure")
+        })
+        .map(|line| truncate_chars(line, SUMMARY_MAX_CHARS))
+}
+
+/// Short human hint for well-known process exit codes. Windows NTSTATUS
+/// codes arrive as signed i32 in Rust's `ExitStatus::code()`.
+pub fn exit_code_hint(code: i32) -> Option<&'static str> {
+    match code as u32 {
+        0xC0000409 => Some(
+            "原生层快速失败（0xC0000409 / STATUS_STACK_BUFFER_OVERRUN）：常见于 Node/libuv 等原生代码栈校验失败或 abort，不是 JS 异常，也不是系统内存不足",
+        ),
+        0xC0000005 => Some("访问冲突（0xC0000005）：原生代码非法内存访问"),
+        0xC00000FD => Some("栈溢出（0xC00000FD）"),
+        0xC000013A => Some("被 Ctrl+C 或外部终止（0xC000013A）"),
+        1 => Some("退出码 1：通常是 dsh 捕获到未捕获异常或启动失败，诊断见 stderr 末尾"),
+        _ => None,
     }
-    if let Some(line) = clean.iter().rev().find(|line| line.starts_with("dsh: ")) {
-        return Some(truncate_chars(line, SUMMARY_MAX_CHARS));
+}
+
+/// Read one line as raw bytes so a non-UTF-8 byte never stops the reader;
+/// invalid sequences are replaced instead of dropping the rest of the stream.
+fn read_lossy_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let n = reader.read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(None);
     }
-    clean.last().map(|line| truncate_chars(line, SUMMARY_MAX_CHARS))
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
 /// Drain a dsh child stdout: store the authenticated web URL in the slot
@@ -773,8 +798,9 @@ pub fn spawn_stdout_reader(
     log: Arc<ServiceLog>,
 ) {
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf) {
             log.record_stdout(&line);
             let mut guard = slot.lock().unwrap();
             if guard.is_none() {
@@ -789,8 +815,9 @@ pub fn spawn_stdout_reader(
 /// Drain a dsh child stderr into the service log / crash tail until EOF.
 pub fn spawn_stderr_reader(stderr: std::process::ChildStderr, log: Arc<ServiceLog>) {
     std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(stderr);
+        let mut buf = Vec::new();
+        while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf) {
             log.record_stderr(&line);
         }
     });
@@ -1097,9 +1124,39 @@ mod tests {
         assert!(got.contains("fatal uncaught exception"));
         assert!(got.contains("Error: boom"));
 
-        let plain = vec!["first".to_string(), "last line".to_string()];
-        assert_eq!(summarize_failure(&plain).as_deref(), Some("last line"));
+        // A trailing warning is just the last log line, not a crash cause.
+        let warn_only = vec![
+            "[dsh-cost-meter] OpenRouter 价格刷新失败(保留本地价格): timed out".to_string(),
+            "{\"level\":\"warn\",\"msg\":\"自动同步连续失败 8 次\"}".to_string(),
+        ];
+        assert_eq!(summarize_failure(&warn_only), None);
         assert_eq!(summarize_failure(&[]), None);
+    }
+
+    #[test]
+    fn explains_common_exit_codes() {
+        assert!(exit_code_hint(-1073740791).unwrap().contains("0xC0000409"));
+        assert!(exit_code_hint(1).is_some());
+        assert_eq!(exit_code_hint(0), None);
+        assert_eq!(exit_code_hint(42), None);
+    }
+
+    #[test]
+    fn lossy_line_reader_survives_invalid_utf8() {
+        let input: &[u8] = b"ok\n\xff\xfe bad\nnext\n";
+        let mut reader = BufReader::new(input);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_lossy_line(&mut reader, &mut buf).unwrap().as_deref(),
+            Some("ok")
+        );
+        let second = read_lossy_line(&mut reader, &mut buf).unwrap().unwrap();
+        assert!(second.contains("bad"));
+        assert_eq!(
+            read_lossy_line(&mut reader, &mut buf).unwrap().as_deref(),
+            Some("next")
+        );
+        assert_eq!(read_lossy_line(&mut reader, &mut buf).unwrap(), None);
     }
 
     #[test]

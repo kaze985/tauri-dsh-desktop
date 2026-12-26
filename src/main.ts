@@ -54,6 +54,7 @@ function renderDetail(el: HTMLElement, detail?: string) {
 function renderStopped(message?: string, detail?: string, logPath?: string) {
   $("stopped-message").textContent = message ?? "dsh 服务意外退出。";
   renderDetail($("stopped-detail"), detail);
+  $("stopped-detail-label").classList.toggle("hidden", !detail);
   const logEl = $("stopped-log");
   if (logPath) {
     logEl.textContent = `日志：${logPath}`;

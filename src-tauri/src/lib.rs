@@ -300,7 +300,7 @@ pub async fn startup_sequence(app: &AppHandle, _kind: StartKind) {
         let detail = if tail.is_empty() { None } else { Some(tail.join("\n")) };
         let mut message = "dsh 在 30 秒内未能就绪，请重试。".to_string();
         if let Some(summary) = service::summarize_failure(&tail) {
-            message.push_str(&format!("\n最近错误：{summary}"));
+            message.push_str(&format!("\n{summary}"));
         }
         emit_full(
             app,
@@ -395,8 +395,13 @@ fn spawn_watchdog(app: AppHandle, mut child: std::process::Child) {
                         Some(c) => format!("dsh 服务意外退出（退出码 {c}）。"),
                         None => "dsh 服务意外退出。".to_string(),
                     };
+                    if let Some(c) = code {
+                        if let Some(hint) = service::exit_code_hint(c) {
+                            message.push_str(&format!("\n{hint}"));
+                        }
+                    }
                     if let Some(summary) = &summary {
-                        message.push_str(&format!("\n最近错误：{summary}"));
+                        message.push_str(&format!("\n{summary}"));
                     }
                     let detail = if tail.is_empty() {
                         None
