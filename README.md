@@ -9,7 +9,8 @@ Windows 桌面客户端，用 Tauri 2 薄壳封装 [DeepSeek Harness (DSH)](http
 - 生命周期：解析绑定地址（局域网访问开启且有私有 IPv4 时用局域网 IP，否则 `127.0.0.1`）→ 把 host/port 写进 `~/.dsh/profiles/web/cordis.patch.yml` 的 webserver 条目（写不了时回退为 `--patch` overlay）→ 端口预检 → `dsh web --host <绑定地址> --port 3080 --no-open`（CREATE_NO_WINDOW；`--no-open` 阻止 dsh 拉起默认浏览器，否则会出现 WebView 与浏览器双窗口）→ TCP 轮询就绪（300ms × 30s）→ 导航；退出统一 `taskkill /PID <pid> /T /F` 杀进程树。
 - 托盘菜单：显示主窗口 / 局域网访问（勾选开关，默认开，切换自动重启服务） / 复制局域网地址 / 检查更新 / 重置关闭行为 / 退出。
 - 关窗确认页：最小化到托盘 / 退出程序 / 重启服务（重启 dsh 并回主界面） / 右上角 ×（返回主页面） / 局域网访问地址展示与复制。
-- 更新检查：后台比对 `dsh --version` 与 `npm view @deepseek-ai/dsh version`，用户确认后 `npm i -g` 升级并重启服务；断网静默跳过。
+- 更新检查：后台比对 `dsh --version` 与 `npm view @deepseek-ai/dsh version`，用户确认后**先停掉 dsh 服务**（等端口释放，避免 Windows 下运行中的 `dsh-cua-windows.exe` 锁住 npm 要替换的包目录）→ `npm i -g`（捕获 stdout/stderr/退出码，遇 EBUSY/EPERM 文件锁最多重试 2 次）→ 重启服务；失败时按 npm 输出区分「文件被占用 / 无权限 / 网络 / 版本不存在 / 磁盘不足 / 超时」等原因并把 npm 错误摘要显示在失败页，不再一律提示网络。断网静默跳过。
+ - 服务日志：dsh 的 stdout/stderr 全程写入 `%LOCALAPPDATA%\com.dsh.desktop\logs\dsh-service.log`（每次启动把上一次的轮转为 `dsh-service.prev.log`，token 参数已打码）；`dsh 服务意外退出` 页面会显示退出码、stderr 末尾与最近一条错误摘要，并提供「打开日志」按钮。
 - 单实例：tauri-plugin-single-instance，二次启动聚焦已有窗口。
 
 ## 局域网访问
@@ -45,7 +46,7 @@ TAURI_BUNDLER_TOOLS_GITHUB_MIRROR=https://gh-proxy.com/https://github.com npm ru
 ## 测试
 
 ```bash
-cd src-tauri && cargo test   # 21 个测试：版本比较 ×3、局域网 IPv4 选择、profile 绑定改写、overlay、LAN URL 派生、启动参数、偏好默认值、按地址端口预检、进程树杀死
+cd src-tauri && cargo test   # 33 个测试：版本比较 ×3、局域网 IPv4 选择、profile 绑定改写、overlay、LAN URL 派生、启动参数、偏好默认值、按地址端口预检、进程树杀死、服务日志/打码/ANSI 清理/错误摘要、命令输出捕获与超时终止、升级失败原因归类（EBUSY/权限/网络/版本/磁盘/超时）
 ```
 
 ## 验收（DoD）

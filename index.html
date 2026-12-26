@@ -20,6 +20,7 @@
         <h2 class="err-title">启动失败</h2>
         <p id="error-message" class="msg"></p>
         <p id="error-code" class="code"></p>
+        <pre id="error-detail" class="log-tail hidden"></pre>
         <div class="actions">
           <button id="btn-retry" class="primary">重试</button>
           <button id="btn-exit" class="ghost">退出</button>
@@ -40,8 +41,11 @@
       <section id="view-stopped" class="card hidden">
         <h2 class="err-title">服务已停止</h2>
         <p id="stopped-message" class="msg">dsh 服务意外退出。</p>
+        <pre id="stopped-detail" class="log-tail hidden"></pre>
+        <p id="stopped-log" class="hint hidden"></p>
         <div class="actions">
           <button id="btn-restart" class="primary">重启服务</button>
+          <button id="btn-open-log" class="ghost hidden">打开日志</button>
           <button id="btn-stop-exit" class="ghost">退出</button>
         </div>
       </section>

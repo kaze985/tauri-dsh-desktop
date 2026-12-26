@@ -55,8 +55,26 @@ body {
 }
 .card h2 { font-size: 20px; font-weight: 600; }
 .err-title { color: var(--danger); }
-.msg { color: var(--fg); line-height: 1.7; font-size: 14px; }
+.msg { color: var(--fg); line-height: 1.7; font-size: 14px; white-space: pre-line; }
 .code { color: var(--muted); font-family: Consolas, monospace; font-size: 12px; }
+.log-tail {
+  width: 100%;
+  max-height: 200px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-align: left;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}
 .hint { color: var(--muted); font-size: 13px; line-height: 1.6; }
 .hint code {
   background: var(--bg);

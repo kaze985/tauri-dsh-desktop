@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use prefs::CloseAction;
 use serde::Serialize;
-use state::AppState;
+use state::{AppState, StoppedInfo};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
@@ -25,20 +25,41 @@ struct ShellStatus {
     phase: &'static str,
     code: Option<&'static str>,
     message: Option<String>,
+    detail: Option<String>,
+    log_path: Option<String>,
 }
 
-/// Push a shell state to the local frontend page.
-fn emit(app: &AppHandle, phase: &'static str, code: Option<&'static str>, message: Option<String>) {
+/// Push a shell state (with optional crash detail and log path) to the local
+/// frontend page.
+fn emit_full(
+    app: &AppHandle,
+    phase: &'static str,
+    code: Option<&'static str>,
+    message: Option<String>,
+    detail: Option<String>,
+    log_path: Option<String>,
+) {
     let payload = ShellStatus {
         phase,
         code,
         message,
+        detail,
+        log_path,
     };
     eprintln!(
         "[shell] phase={phase}{}",
         code.map(|c| format!(" code={c}")).unwrap_or_default()
     );
     let _ = app.emit("shell://status", payload);
+}
+
+/// Push a shell state to the local frontend page.
+fn emit(app: &AppHandle, phase: &'static str, code: Option<&'static str>, message: Option<String>) {
+    emit_full(app, phase, code, message, None, None);
+}
+
+fn log_path_of(log: &service::ServiceLog) -> Option<String> {
+    log.path().map(|p| p.to_string_lossy().into_owned())
 }
 
 fn pct(s: &str) -> String {
@@ -74,8 +95,14 @@ fn navigate_shell(app: &AppHandle, hash: &str) {
     }
 }
 
-fn navigate_shell_error(app: &AppHandle, code: &str, message: &str) {
-    let hash = format!("error?code={}&message={}", pct(code), pct(message));
+/// Navigate to the shell error page. `detail` (optional diagnostic output)
+/// travels in the hash so it survives the navigation and is shown in the
+/// error card's log area.
+fn navigate_shell_error(app: &AppHandle, code: &str, message: &str, detail: Option<&str>) {
+    let mut hash = format!("error?code={}&message={}", pct(code), pct(message));
+    if let Some(detail) = detail.filter(|d| !d.is_empty()) {
+        hash.push_str(&format!("&detail={}", pct(detail)));
+    }
     navigate_shell(app, &hash);
 }
 
@@ -207,9 +234,29 @@ pub async fn startup_sequence(app: &AppHandle, _kind: StartKind) {
         return;
     }
 
+    // Capture dsh stdout/stderr for the whole run, rotating the previous run
+    // to dsh-service.prev.log. Without this the shell discarded the only copy
+    // of a fatal diagnostic (dsh's fail-loud handler writes to stderr).
+    let log = service::ServiceLog::create(
+        app.path()
+            .app_log_dir()
+            .ok()
+            .map(|dir| dir.join("dsh-service.log")),
+    );
+    log.note(&format!(
+        "launch: {}",
+        service::spawn_args(bind_addr, service::PORT, overlay.as_deref()).join(" ")
+    ));
+    {
+        let state = app.state::<AppState>();
+        *state.service_log.lock().unwrap() = Some(log.clone());
+        *state.last_stopped.lock().unwrap() = None;
+    }
+
     let mut child = match service::spawn_dsh_on(bind_addr, service::PORT, overlay.as_deref()) {
         Ok(c) => c,
         Err(e) => {
+            log.note(&format!("spawn failed: {e}"));
             emit(
                 app,
                 "error",
@@ -220,13 +267,17 @@ pub async fn startup_sequence(app: &AppHandle, _kind: StartKind) {
         }
     };
 
-    // Capture dsh web's authenticated URL (with ?token=) from its stdout.
-    // Newer dsh versions require the token query param to load the UI.
+    // Capture dsh web's authenticated URL (with ?token=) from its stdout and
+    // tee both streams into the service log. Newer dsh versions require the
+    // token query param to load the UI.
     {
         let state = app.state::<AppState>();
         *state.web_url.lock().unwrap() = None;
         if let Some(out) = child.stdout.take() {
-            service::spawn_url_reader(out, state.web_url.clone());
+            service::spawn_stdout_reader(out, state.web_url.clone(), log.clone());
+        }
+        if let Some(err) = child.stderr.take() {
+            service::spawn_stderr_reader(err, log.clone());
         }
     }
 
@@ -242,11 +293,22 @@ pub async fn startup_sequence(app: &AppHandle, _kind: StartKind) {
 
     if !ready {
         service::kill_child_tree(&mut child);
-        emit(
+        // Give the reader threads a moment to drain whatever dsh printed.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        log.note("dsh did not open its port within 30s; process killed");
+        let tail = log.tail();
+        let detail = if tail.is_empty() { None } else { Some(tail.join("\n")) };
+        let mut message = "dsh 在 30 秒内未能就绪，请重试。".to_string();
+        if let Some(summary) = service::summarize_failure(&tail) {
+            message.push_str(&format!("\n最近错误：{summary}"));
+        }
+        emit_full(
             app,
             "error",
             Some("startup-timeout"),
-            Some("dsh 在 30 秒内未能就绪，请重试。".to_string()),
+            Some(message),
+            detail,
+            log_path_of(&log),
         );
         return;
     }
@@ -255,6 +317,7 @@ pub async fn startup_sequence(app: &AppHandle, _kind: StartKind) {
         let state = app.state::<AppState>();
         let mut g = state.pid.lock().unwrap();
         *g = Some(child.id());
+        *state.last_stopped.lock().unwrap() = None;
     }
 
     emit(app, "ready", None, None);
@@ -302,7 +365,7 @@ fn spawn_watchdog(app: AppHandle, mut child: std::process::Child) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Ok(Some(_status)) = child.try_wait() {
+            if let Ok(Some(status)) = child.try_wait() {
                 let state = app.state::<AppState>();
                 {
                     let mut g = state.pid.lock().unwrap();
@@ -316,7 +379,44 @@ fn spawn_watchdog(app: AppHandle, mut child: std::process::Child) {
                 let upgrading = state.upgrading.load(Ordering::SeqCst);
                 let restarting = state.restarting.load(Ordering::SeqCst);
                 if !shutting && !upgrading && !restarting {
-                    emit(&app, "stopped", None, None);
+                    let code = status.code();
+                    let log = state.service_log.lock().unwrap().clone();
+                    let tail = log.as_ref().map(|l| l.tail()).unwrap_or_default();
+                    let summary = service::summarize_failure(&tail);
+                    let log_path = log.as_ref().and_then(|l| log_path_of(l));
+                    if let Some(log) = &log {
+                        log.note(&format!(
+                            "dsh exited unexpectedly (exit code {}); last error: {}",
+                            code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into()),
+                            summary.as_deref().unwrap_or("(none)")
+                        ));
+                    }
+                    let mut message = match code {
+                        Some(c) => format!("dsh 服务意外退出（退出码 {c}）。"),
+                        None => "dsh 服务意外退出。".to_string(),
+                    };
+                    if let Some(summary) = &summary {
+                        message.push_str(&format!("\n最近错误：{summary}"));
+                    }
+                    let detail = if tail.is_empty() {
+                        None
+                    } else {
+                        Some(tail.join("\n"))
+                    };
+                    let info = StoppedInfo {
+                        message: message.clone(),
+                        detail: detail.clone(),
+                        log_path: log_path.clone(),
+                    };
+                    *state.last_stopped.lock().unwrap() = Some(info);
+                    emit_full(
+                        &app,
+                        "stopped",
+                        Some("service-exited"),
+                        Some(message),
+                        detail,
+                        log_path,
+                    );
                     navigate_shell(&app, "stopped");
                 }
                 break;
@@ -380,6 +480,35 @@ fn dismiss_close(app: AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         restore_content(&app, &w);
     }
+}
+
+/// Report of the last unexpected dsh exit, for the stopped page after navigation.
+#[tauri::command]
+fn get_stopped_info(app: AppHandle) -> Option<StoppedInfo> {
+    app.state::<AppState>().last_stopped.lock().unwrap().clone()
+}
+
+/// Open the current dsh service log in Notepad (fallback: default handler).
+#[tauri::command]
+fn open_service_log(app: AppHandle) -> bool {
+    let path = app
+        .state::<AppState>()
+        .service_log
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|l| l.path().map(|p| p.to_path_buf()));
+    let Some(path) = path else {
+        return false;
+    };
+    if std::process::Command::new("notepad").arg(&path).spawn().is_ok() {
+        return true;
+    }
+    std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(&path)
+        .spawn()
+        .is_ok()
 }
 
 #[tauri::command]
@@ -449,7 +578,9 @@ pub fn run() {
             install_dsh,
             get_lan_url,
             copy_lan_url,
-            dismiss_close
+            dismiss_close,
+            get_stopped_info,
+            open_service_log
         ])
         .setup(|app| {
             // Load persisted close behavior.

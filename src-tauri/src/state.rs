@@ -2,7 +2,18 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use serde::Serialize;
+
 use crate::prefs::Prefs;
+use crate::service::ServiceLog;
+
+/// Snapshot shown on the stopped page when the dsh service exited unexpectedly.
+#[derive(Clone, Serialize)]
+pub struct StoppedInfo {
+    pub message: String,
+    pub detail: Option<String>,
+    pub log_path: Option<String>,
+}
 
 /// Shared application state managed by Tauri.
 pub struct AppState {
@@ -21,6 +32,10 @@ pub struct AppState {
     pub bind_addr: Mutex<Ipv4Addr>,
     /// Tokenized LAN access URL for the current run (None when LAN access is inactive).
     pub lan_url: Mutex<Option<String>>,
+    /// Log sink for the current (or most recent) dsh service run.
+    pub service_log: Mutex<Option<Arc<ServiceLog>>>,
+    /// Last unexpected-exit report, read back by the stopped page after navigation.
+    pub last_stopped: Mutex<Option<StoppedInfo>>,
     /// Persisted user preferences (close behavior, LAN access).
     pub prefs: Mutex<Prefs>,
 }
@@ -35,6 +50,8 @@ impl Default for AppState {
             restarting: AtomicBool::new(false),
             bind_addr: Mutex::new(Ipv4Addr::LOCALHOST),
             lan_url: Mutex::new(None),
+            service_log: Mutex::new(None),
+            last_stopped: Mutex::new(None),
             prefs: Mutex::new(Prefs::default()),
         }
     }

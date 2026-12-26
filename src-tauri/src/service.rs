@@ -7,10 +7,13 @@
 //! node/dsh grandchildren (plain child.kill() would orphan them and leave
 //! port 3080 held).
 
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -140,6 +143,104 @@ pub fn run_wait(cmd: &str, args: &[&str], timeout_secs: u64) -> bool {
     }
 }
 
+/// Captured result of one command run through `cmd /C`.
+pub struct CommandOutput {
+    /// True only when the process exited with code 0 before the timeout.
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+    /// True when the process was killed because it exceeded the timeout.
+    pub timed_out: bool,
+    /// Exit code when the process exited on its own (None on timeout or when
+    /// the code is unavailable).
+    pub exit_code: Option<i32>,
+}
+
+impl CommandOutput {
+    /// Stdout and stderr joined in order, for diagnostics.
+    pub fn combined(&self) -> String {
+        let mut s = String::new();
+        if !self.stdout.trim().is_empty() {
+            s.push_str(self.stdout.trim_end());
+        }
+        if !self.stderr.trim().is_empty() {
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str(self.stderr.trim_end());
+        }
+        s
+    }
+}
+
+/// Run a command like `run_wait`, but capture stdout/stderr and the exit
+/// status instead of discarding them. Failures can then be explained from
+/// the tool's own output (npm prints `npm error ...` lines) instead of being
+/// reduced to a generic "check your network" message. Returns None only when
+/// the process could not be spawned at all. On timeout the whole process tree
+/// is killed so no npm node child outlives the call.
+pub fn run_capture(cmd: &str, args: &[&str], timeout_secs: u64) -> Option<CommandOutput> {
+    let mut child = Command::new("cmd")
+        .args(["/C", cmd])
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let mut stderr_pipe = child.stderr.take()?;
+    // Drain both pipes on their own threads so a full pipe buffer can never
+    // block the child (npm writes a lot of progress and warnings to stderr).
+    let stdout_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout_pipe.read_to_string(&mut s);
+        s
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr_pipe.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let mut exit_code = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() > deadline {
+                    timed_out = true;
+                    kill_tree_by_pid(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => {
+                kill_tree_by_pid(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Some(CommandOutput {
+        success: !timed_out && exit_code == Some(0),
+        stdout,
+        stderr,
+        timed_out,
+        exit_code,
+    })
+}
+
 /// Installed dsh version, read from dsh --version (None if dsh is missing).
 pub fn dsh_version() -> Option<String> {
     run_out("dsh", &["--version"], 15)
@@ -170,7 +271,7 @@ pub fn spawn_dsh_on(host: Ipv4Addr, port: u16, overlay: Option<&Path>) -> std::i
         .args(spawn_args(host, port, overlay))
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .spawn()
 }
@@ -488,21 +589,209 @@ pub fn parse_auth_url(line: &str) -> Option<String> {
     }
 }
 
-/// Drain a dsh child stdout, storing the authenticated web URL in the slot
-/// once the "dsh web: <url>" line is seen; runs until stdout reaches EOF.
-pub fn spawn_url_reader(
+/// Number of recent stderr lines kept in memory for crash reports.
+pub const TAIL_LINES: usize = 80;
+/// Longest failure summary placed in the stopped-page message.
+const SUMMARY_MAX_CHARS: usize = 300;
+
+/// Sink for one dsh service run. Every stdout/stderr line is appended to
+/// `dsh-service.log` when a path is available, and the most recent stderr
+/// lines are retained in memory so an unexpected exit can show why the
+/// service died. DSH's fail-loud handlers write their only diagnostic to
+/// stderr, which the shell used to discard.
+pub struct ServiceLog {
+    path: Option<PathBuf>,
+    file: Mutex<Option<File>>,
+    started: Instant,
+    tail: Mutex<VecDeque<String>>,
+}
+
+impl ServiceLog {
+    /// Create the log sink for one service run. An existing log file is
+    /// rotated to `dsh-service.prev.log` so the previous run's output survives.
+    pub fn create(path: Option<PathBuf>) -> Arc<Self> {
+        let file = path.as_ref().and_then(|p| {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let prev = p.with_extension("prev.log");
+            let _ = std::fs::remove_file(&prev);
+            let _ = std::fs::rename(p, &prev);
+            OpenOptions::new().create(true).append(true).open(p).ok()
+        });
+        Arc::new(Self {
+            path,
+            file: Mutex::new(file),
+            started: Instant::now(),
+            tail: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    /// Path of the log file for this run, when logging is available.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn write_line(&self, tag: &str, line: &str) {
+        let mut guard = self.file.lock().unwrap();
+        if let Some(file) = guard.as_mut() {
+            let elapsed = self.started.elapsed().as_secs_f64();
+            let _ = writeln!(file, "[+{elapsed:8.3}s] [{tag}] {line}");
+            let _ = file.flush();
+        }
+    }
+
+    /// Record a shell-side event (launch, exit, restart) in the log.
+    pub fn note(&self, message: &str) {
+        self.write_line("shell", &mask_tokens(message));
+    }
+
+    /// Record one dsh stdout line; token query values are masked first.
+    pub fn record_stdout(&self, line: &str) {
+        self.write_line("out", &mask_tokens(line));
+    }
+
+    /// Record one dsh stderr line: written to the log and kept in the
+    /// in-memory crash tail with ANSI escapes stripped.
+    pub fn record_stderr(&self, line: &str) {
+        let clean = strip_ansi(line);
+        self.write_line("err", &mask_tokens(&clean));
+        let mut tail = self.tail.lock().unwrap();
+        if tail.len() >= TAIL_LINES {
+            tail.pop_front();
+        }
+        tail.push_back(clean);
+    }
+
+    /// Most recent stderr lines, oldest first.
+    pub fn tail(&self) -> Vec<String> {
+        self.tail.lock().unwrap().iter().cloned().collect()
+    }
+}
+
+/// Replace `token=...` query values with `***` before writing to the log.
+pub fn mask_tokens(line: &str) -> String {
+    const NEEDLE: &str = "token=";
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(i) = rest.find(NEEDLE) {
+        out.push_str(&rest[..i + NEEDLE.len()]);
+        let after = &rest[i + NEEDLE.len()..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ')' | '>' | ']')
+            })
+            .unwrap_or(after.len());
+        if end > 0 {
+            out.push_str("***");
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strip ANSI CSI/OSC escape sequences from a log line.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Truncate to at most `max` characters, appending an ellipsis when cut.
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Pick the line that best explains why dsh exited from its stderr tail.
+/// DSH's fail-loud handler prints `dsh: fatal uncaught exception: ...` or
+/// `dsh: fatal load failure: ...`; fall back to the last non-empty line.
+pub fn summarize_failure(tail: &[String]) -> Option<String> {
+    let clean: Vec<&str> = tail
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let fatal = clean.iter().rev().find(|line| {
+        line.contains("fatal uncaught exception") || line.contains("fatal load failure")
+    });
+    if let Some(line) = fatal {
+        return Some(truncate_chars(line, SUMMARY_MAX_CHARS));
+    }
+    if let Some(line) = clean.iter().rev().find(|line| line.starts_with("dsh: ")) {
+        return Some(truncate_chars(line, SUMMARY_MAX_CHARS));
+    }
+    clean.last().map(|line| truncate_chars(line, SUMMARY_MAX_CHARS))
+}
+
+/// Drain a dsh child stdout: store the authenticated web URL in the slot
+/// once the "dsh web: <url>" line is seen, tee every line into the service
+/// log, and run until stdout reaches EOF.
+pub fn spawn_stdout_reader(
     stdout: std::process::ChildStdout,
     slot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    log: Arc<ServiceLog>,
 ) {
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
+            log.record_stdout(&line);
             let mut guard = slot.lock().unwrap();
             if guard.is_none() {
                 if let Some(url) = parse_auth_url(&line) {
                     *guard = Some(url);
                 }
             }
+        }
+    });
+}
+
+/// Drain a dsh child stderr into the service log / crash tail until EOF.
+pub fn spawn_stderr_reader(stderr: std::process::ChildStderr, log: Arc<ServiceLog>) {
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            log.record_stderr(&line);
         }
     });
 }
@@ -771,5 +1060,142 @@ mod tests {
             !listing.to_ascii_lowercase().contains("ping.exe"),
             "orphaned ping.exe survived the tree kill: {listing}"
         );
+    }
+
+    #[test]
+    fn masks_token_query_values() {
+        assert_eq!(
+            mask_tokens("dsh web: http://127.0.0.1:3080/?token=abcdef"),
+            "dsh web: http://127.0.0.1:3080/?token=***"
+        );
+        assert_eq!(
+            mask_tokens("open http://h/?token=abc&x=1 now"),
+            "open http://h/?token=***&x=1 now"
+        );
+        assert_eq!(mask_tokens("no secret here"), "no secret here");
+    }
+
+    #[test]
+    fn strips_ansi_color_sequences() {
+        let line = "\u{1b}[31mdsh: fatal uncaught exception: Error: boom\u{1b}[0m";
+        assert_eq!(
+            strip_ansi(line),
+            "dsh: fatal uncaught exception: Error: boom"
+        );
+        assert_eq!(strip_ansi("plain text"), "plain text");
+    }
+
+    #[test]
+    fn summarizes_fatal_dsh_line() {
+        let tail = vec![
+            "    at foo (file:///x.js:1:1)".to_string(),
+            "dsh: fatal uncaught exception: Error: boom".to_string(),
+            "{".to_string(),
+            "  stack: ...".to_string(),
+        ];
+        let got = summarize_failure(&tail).unwrap();
+        assert!(got.contains("fatal uncaught exception"));
+        assert!(got.contains("Error: boom"));
+
+        let plain = vec!["first".to_string(), "last line".to_string()];
+        assert_eq!(summarize_failure(&plain).as_deref(), Some("last line"));
+        assert_eq!(summarize_failure(&[]), None);
+    }
+
+    #[test]
+    fn service_log_writes_rotates_and_keeps_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-service-log-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dsh-service.log");
+        std::fs::write(&path, "previous run\n").unwrap();
+
+        let log = ServiceLog::create(Some(path.clone()));
+        log.note("launch: dsh web");
+        log.record_stdout("dsh web: http://127.0.0.1:3080/?token=secret");
+        log.record_stderr("\u{1b}[31mfatal: boom\u{1b}[0m");
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("[shell] launch: dsh web"));
+        assert!(content.contains("token=***"));
+        assert!(!content.contains("secret"));
+        assert!(content.contains("[err] fatal: boom"));
+        assert_eq!(log.tail(), vec!["fatal: boom".to_string()]);
+        let prev = std::fs::read_to_string(dir.join("dsh-service.prev.log")).unwrap();
+        assert_eq!(prev, "previous run\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// run_capture keeps stdout, stderr and the exit code so callers can
+    /// explain a failure from the tool's own output instead of discarding it.
+    #[test]
+    fn run_capture_captures_stdout_stderr_and_exit_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-run-capture-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let probe = dir.join("probe.bat");
+        std::fs::write(
+            &probe,
+            "@echo off\r\necho hello-from-stdout\r\necho oops-from-stderr 1>&2\r\nexit /b 3\r\n",
+        )
+        .unwrap();
+
+        let out = run_capture(probe.to_str().unwrap(), &[], 15).expect("spawn probe.bat");
+        assert!(!out.success);
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, Some(3));
+        assert!(out.stdout.contains("hello-from-stdout"), "stdout={}", out.stdout);
+        assert!(out.stderr.contains("oops-from-stderr"), "stderr={}", out.stderr);
+        let combined = out.combined();
+        assert!(combined.contains("hello-from-stdout"));
+        assert!(combined.contains("oops-from-stderr"));
+
+        let ok = run_capture("echo", &["capture-ok"], 15).expect("spawn echo");
+        assert!(ok.success, "exit={:?}", ok.exit_code);
+        assert!(!ok.timed_out);
+        assert_eq!(ok.stdout.trim(), "capture-ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hung command is killed as a tree and reported as timed out instead
+    /// of blocking the caller forever. Uses `node` (not `ping`) because the
+    /// tree-kill test asserts that no ping.exe exists anywhere while tests
+    /// run concurrently.
+    #[test]
+    fn run_capture_times_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-run-capture-hang-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hang = dir.join("hang.bat");
+        std::fs::write(
+            &hang,
+            "@echo off\r\nnode -e \"setTimeout(function () {}, 20000)\"\r\n",
+        )
+        .unwrap();
+        let started = Instant::now();
+        let out = run_capture(hang.to_str().unwrap(), &[], 1).expect("spawn hang.bat");
+        assert!(out.timed_out, "exit={:?} stderr={}", out.exit_code, out.stderr);
+        assert!(!out.success);
+        assert!(out.exit_code.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
